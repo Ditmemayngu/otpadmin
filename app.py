@@ -12,10 +12,13 @@ message reveals its contents and any OTP detected in the body.  No
 login is required — simply load the page and an email is generated.
 """
 
+import html
+from html.parser import HTMLParser
 import json
 import os
 import random
 import re
+from urllib.parse import urlparse
 from flask import Flask, jsonify, render_template_string, request
 import requests
 
@@ -72,6 +75,416 @@ def parse_otp(text: str):
     return m.group(0) if m else None
 
 
+VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+DROP_CONTENT_TAGS = {"script", "iframe", "frame", "frameset", "object", "applet"}
+DROP_VOID_TAGS = {"base", "embed"}
+
+ACTION_TEXT_KEYWORDS = (
+    "sign in", "log in", "login", "verify", "confirm", "activate",
+    "continue", "accept", "approve", "authorize", "authenticate",
+    "reset", "recover", "magic link", "get code", "complete",
+    "validate", "claim", "open ", "click here",
+    "xác minh", "xác nhận", "đăng nhập", "kích hoạt", "tiếp tục",
+)
+STRONG_AUTH_TEXT_KEYWORDS = (
+    "sign in", "log in", "login", "verify", "confirm", "activate",
+    "reset", "magic link", "xác minh", "xác nhận", "đăng nhập", "kích hoạt",
+)
+ACTION_URL_KEYWORDS = (
+    "magic-link", "magic_link", "magiclink", "verify", "confirm",
+    "signin", "sign-in", "login", "log-in", "auth", "activate",
+    "token", "oauth", "callback", "validate", "reset", "code",
+    "invite", "action", "sso",
+)
+NOISE_TEXT_KEYWORDS = (
+    "unsubscribe", "privacy", "terms", "cookie", "help", "support",
+    "contact", "opt out", "opt-out", "manage preferences", "email preferences",
+    "view in browser", "view online", "twitter", "linkedin", "youtube",
+    "instagram", "facebook", "tiktok", "status", "blog", "about us", "careers",
+)
+SOCIAL_HOSTS = (
+    "twitter.com", "x.com", "linkedin.com", "youtube.com",
+    "instagram.com", "facebook.com", "tiktok.com",
+)
+NOISE_URL_KEYWORDS = ("unsubscribe", "privacy", "terms", "optout", "opt-out", "preferences")
+
+
+def is_safe_url(url, allow_mailto=False, allow_data_image=False):
+    if not url or not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or any(ord(c) < 32 or ord(c) == 127 for c in u):
+        return False
+    if allow_data_image and re.match(
+        r"^data:image/(?:png|jpe?g|gif|webp|bmp|ico);base64,[a-z0-9+/=\s]+$", u, re.I
+    ):
+        return True
+    try:
+        parsed = urlparse(u)
+    except Exception:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme in ("http", "https"):
+        return bool(parsed.netloc)
+    if allow_mailto and scheme == "mailto":
+        return bool(parsed.path)
+    return False
+
+
+def html_to_text(raw_html):
+    if not raw_html:
+        return ""
+    text = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.S)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</(?:p|div|tr|li|h[1-6]|table|section|blockquote)>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    cleaned = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def get_body_parts(msg):
+    body = msg.get("body", "")
+    if isinstance(body, dict):
+        body_text = body.get("text") or ""
+        body_html = body.get("html") or ""
+        if body_html and not body_text:
+            body_text = html_to_text(body_html)
+        if not body_text and not body_html:
+            body_text = str(body)
+        return str(body_text), str(body_html)
+    raw = "" if body is None else str(body)
+    if re.search(r"<(?:!doctype|html|body|div|table|p|a|br)\b", raw, re.I):
+        return html_to_text(raw), raw
+    return raw, ""
+
+
+class _LinkExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+        self._stack = []
+        self._current = None
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+        if t == "a" and self._current is None:
+            href = attr_map.get("href", "").strip()
+            parent_style = ""
+            parent_class = ""
+            for pt, pstyle, pclass in reversed(self._stack):
+                if pt in ("td", "div", "span", "p", "th"):
+                    parent_style = pstyle
+                    parent_class = pclass
+                    break
+            self._current = {
+                "url": href,
+                "parts": [],
+                "has_img": False,
+                "img_alt": "",
+                "style": attr_map.get("style", ""),
+                "class": attr_map.get("class", ""),
+                "parent_style": parent_style,
+                "parent_class": parent_class,
+            }
+        elif t == "img" and self._current is not None:
+            self._current["has_img"] = True
+            alt = attr_map.get("alt", "").strip()
+            if alt and not self._current["img_alt"]:
+                self._current["img_alt"] = alt
+        if t not in VOID_HTML_TAGS:
+            self._stack.append((t, attr_map.get("style", ""), attr_map.get("class", "")))
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "a" and self._current is not None:
+            label = re.sub(r"\s+", " ", "".join(self._current["parts"])).strip()
+            self.links.append({
+                "url": self._current["url"],
+                "label": label,
+                "has_img": self._current["has_img"],
+                "img_alt": self._current["img_alt"],
+                "style": self._current["style"],
+                "class": self._current["class"],
+                "parent_style": self._current["parent_style"],
+                "parent_class": self._current["parent_class"],
+            })
+            self._current = None
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == t:
+                del self._stack[idx:]
+                break
+
+    def handle_data(self, data):
+        if self._current is not None:
+            self._current["parts"].append(data)
+
+
+def _is_noise_link(label, img_alt, has_img, url):
+    label_low = label.lower()
+    alt_low = img_alt.lower()
+    if not label and has_img:
+        return True
+    has_strong_auth = any(k in label_low for k in STRONG_AUTH_TEXT_KEYWORDS)
+    if not has_strong_auth:
+        if any(k in label_low for k in NOISE_TEXT_KEYWORDS) or any(k in alt_low for k in NOISE_TEXT_KEYWORDS):
+            return True
+    try:
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        path_q = f"{parsed.path}?{parsed.query}".lower()
+    except Exception:
+        host, path_q = "", ""
+    if any(host == sh or host.endswith("." + sh) for sh in SOCIAL_HOSTS):
+        return True
+    if not has_strong_auth and any(k in path_q for k in NOISE_URL_KEYWORDS):
+        return True
+    return False
+
+
+def _score_action_link(item):
+    label = item["label"]
+    url = item["url"]
+    if not is_safe_url(url):
+        return -1
+    if _is_noise_link(label, item.get("img_alt", ""), item.get("has_img", False), url):
+        return -1
+    label_low = label.lower()
+    url_low = url.lower()
+    style_blob = " ".join([
+        item.get("style", ""),
+        item.get("class", ""),
+        item.get("parent_style", ""),
+        item.get("parent_class", ""),
+    ]).lower()
+    score = 0
+    if any(k in label_low for k in ACTION_TEXT_KEYWORDS):
+        score += 10
+    if any(k in url_low for k in ACTION_URL_KEYWORDS):
+        score += 8
+    if any(k in style_blob for k in ("padding", "background", "border-radius", "inline-block", "btn", "button")):
+        score += 4
+    return score
+
+
+def extract_action_links(body_html, body_text):
+    candidates = []
+    seen_urls = {}
+    if body_html:
+        extractor = _LinkExtractor()
+        try:
+            extractor.feed(body_html)
+            extractor.close()
+        except Exception:
+            pass
+        for item in extractor.links:
+            url = item["url"]
+            if not is_safe_url(url):
+                continue
+            if url in seen_urls:
+                prev = candidates[seen_urls[url]]
+                if not prev["label"] and item["label"]:
+                    prev["label"] = item["label"]
+                continue
+            seen_urls[url] = len(candidates)
+            candidates.append(item)
+
+    if body_text:
+        for raw_url in re.findall(r"https?://[^\s<>\"'\)\]]+", body_text):
+            url = raw_url.rstrip(".,;:!?")
+            if not is_safe_url(url) or url in seen_urls:
+                continue
+            seen_urls[url] = len(candidates)
+            candidates.append({
+                "url": url,
+                "label": "",
+                "has_img": False,
+                "img_alt": "",
+                "style": "",
+                "class": "",
+                "parent_style": "",
+                "parent_class": "",
+            })
+
+    scored = []
+    for idx, item in enumerate(candidates):
+        score = _score_action_link(item)
+        if score > 0:
+            label = item["label"] or "Mở liên kết xác minh"
+            if len(label) > 60:
+                label = label[:57] + "..."
+            scored.append((score, -idx, {"label": label, "url": item["url"]}))
+
+    if scored:
+        scored.sort(reverse=True)
+        return [x[2] for x in scored[:5]]
+
+    if not body_html and candidates:
+        fallback = []
+        for item in candidates:
+            if not _is_noise_link(item["label"], "", False, item["url"]):
+                fallback.append({"label": item["label"] or "Mở liên kết", "url": item["url"]})
+            if len(fallback) >= 3:
+                break
+        return fallback
+    return []
+
+
+class _EmailHTMLSanitizer(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.out = []
+        self.drop_depth = 0
+        self.in_style = False
+        self.has_html = False
+        self.has_head = False
+        self.base_injected = False
+
+    def _emit_tag(self, tag, attrs):
+        t = tag.lower()
+        if t in DROP_VOID_TAGS:
+            return
+        if t in DROP_CONTENT_TAGS:
+            self.drop_depth += 1
+            return
+        if self.drop_depth > 0:
+            return
+        if t == "meta" and any(k and k.lower() == "http-equiv" for k, _ in attrs):
+            return
+        if t == "form":
+            t = "div"
+        if t == "html":
+            self.has_html = True
+        elif t == "head":
+            self.has_head = True
+        elif t == "style":
+            self.in_style = True
+
+        cleaned_attrs = []
+        for k, v in attrs:
+            if not k:
+                continue
+            kl = k.lower()
+            if kl.startswith("on") or kl == "srcdoc":
+                continue
+            if t == "a":
+                if kl in ("target", "rel"):
+                    continue
+                if kl == "href":
+                    if v is None:
+                        continue
+                    vs = v.strip()
+                    if not (vs.startswith("#") or is_safe_url(vs, allow_mailto=True)):
+                        continue
+                    v = vs
+            elif t in ("img", "source") and kl == "src":
+                if v is None or not is_safe_url(v, allow_data_image=True):
+                    continue
+            elif kl in ("action", "formaction", "poster", "background"):
+                if v is None or not is_safe_url(v):
+                    continue
+            cleaned_attrs.append((k, v))
+
+        if t == "a":
+            cleaned_attrs.append(("target", "_blank"))
+            cleaned_attrs.append(("rel", "noopener noreferrer"))
+
+        attr_str = ""
+        for k, v in cleaned_attrs:
+            if v is None:
+                attr_str += f" {k}"
+            else:
+                attr_str += f' {k}="{html.escape(v, quote=True)}"'
+        self.out.append(f"<{t}{attr_str}>")
+        if t == "head" and not self.base_injected:
+            self.out.append('<base target="_blank">')
+            self.base_injected = True
+
+    def handle_starttag(self, tag, attrs):
+        self._emit_tag(tag, attrs)
+
+    def handle_startendtag(self, tag, attrs):
+        t = tag.lower()
+        if t in DROP_CONTENT_TAGS or t in DROP_VOID_TAGS:
+            return
+        self._emit_tag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in DROP_CONTENT_TAGS:
+            if self.drop_depth > 0:
+                self.drop_depth -= 1
+            return
+        if self.drop_depth > 0 or t in VOID_HTML_TAGS:
+            return
+        if t == "form":
+            t = "div"
+        if t == "style":
+            self.in_style = False
+        self.out.append(f"</{t}>")
+
+    def handle_data(self, data):
+        if self.drop_depth > 0:
+            return
+        if self.in_style:
+            safe_css = re.sub(r"javascript\s*:", "blocked:", data, flags=re.I)
+            safe_css = re.sub(r"expression\s*\(", "blocked(", safe_css, flags=re.I)
+            self.out.append(safe_css.replace("<", "&lt;"))
+        else:
+            self.out.append(data.replace("<", "&lt;").replace(">", "&gt;"))
+
+    def handle_entityref(self, name):
+        if self.drop_depth == 0:
+            self.out.append(f"&{name};")
+
+    def handle_charref(self, name):
+        if self.drop_depth == 0:
+            self.out.append(f"&#{name};")
+
+    def handle_decl(self, decl):
+        if self.drop_depth == 0:
+            self.out.append(f"<!{decl}>")
+
+    def handle_comment(self, data):
+        return
+
+
+def sanitize_email_html(raw_html):
+    if not raw_html or not raw_html.strip():
+        return ""
+    parser = _EmailHTMLSanitizer()
+    try:
+        parser.feed(raw_html)
+        parser.close()
+    except Exception:
+        return ""
+    cleaned = "".join(parser.out).strip()
+    if not cleaned:
+        return ""
+    if not parser.has_html:
+        return (
+            '<!doctype html><html><head><meta charset="utf-8"><base target="_blank">'
+            "<style>body{font-family:Arial,sans-serif;font-size:14px;color:#111;margin:12px;"
+            "word-break:break-word}img{max-width:100%;height:auto}</style></head>"
+            f"<body>{cleaned}</body></html>"
+        )
+    if not parser.base_injected:
+        cleaned = re.sub(
+            r"(<html\b[^>]*>)",
+            r'\1<head><meta charset="utf-8"><base target="_blank"></head>',
+            cleaned,
+            count=1,
+            flags=re.I,
+        )
+    return cleaned
+
+
 app = Flask(__name__)
 
 
@@ -123,18 +536,18 @@ def api_message(message_id):
     try:
         resp = requests.get(API_MESSAGE.format(message_id), params={"mailbox": email}, timeout=10)
         msg = resp.json() if resp.ok else {}
-        body_data = msg.get("body", "")
-        if isinstance(body_data, dict):
-            body = body_data.get("text", "") or body_data.get("html", "") or ""
-        else:
-            body = str(body_data or "")
+        body_text, body_html = get_body_parts(msg)
+        sanitized_html = sanitize_email_html(body_html) if body_html else ""
+        links = extract_action_links(body_html, body_text)
         return jsonify({
             "id": message_id,
             "subject": msg.get("subject", ""),
             "from": msg.get("from", ""),
             "date": msg.get("date", ""),
-            "body": body,
-            "otp": parse_otp(body),
+            "body": body_text,
+            "body_html": sanitized_html,
+            "otp": parse_otp(body_text),
+            "links": links,
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -158,7 +571,7 @@ def api_new_email():
 
 
 # HTML template with mobile responsive styles and JS
-TEMPLATE = """
+TEMPLATE = r"""
 <!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -227,7 +640,7 @@ TEMPLATE = """
         }
         .message-list {
             width: 35%;
-            max-height: 300px;
+            max-height: 620px;
             overflow-y: auto;
             border-right: 1px solid #ddd;
             padding-right: 10px;
@@ -238,7 +651,7 @@ TEMPLATE = """
         .message-item.active { background-color: #e8f5e9; }
         .message-content {
             width: 65%;
-            max-height: 300px;
+            max-height: 620px;
             overflow-y: auto;
         }
         .otp {
@@ -260,11 +673,102 @@ TEMPLATE = """
             font-size: 0.85em;
         }
         .otp-copy:hover { background-color: #1e88e5; }
+        .action-links-box {
+            margin: 10px 0;
+            padding: 10px;
+            border: 1px solid #b6d4fe;
+            background: #f0f6ff;
+            border-radius: 8px;
+        }
+        .action-links-title {
+            font-weight: bold;
+            font-size: 13px;
+            margin-bottom: 8px;
+            color: #084298;
+        }
+        .action-link-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 6px;
+        }
+        .action-link-row:last-child { margin-bottom: 0; }
+        .action-btn {
+            display: inline-block;
+            padding: 8px 14px;
+            background: #1677ff;
+            color: #fff;
+            text-decoration: none;
+            border-radius: 6px;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        .action-btn:hover { background: #0958d9; }
+        .copy-link-btn {
+            padding: 7px 10px;
+            font-size: 13px;
+            border: 1px solid #bbb;
+            background: #fff;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        .copy-link-btn:hover { background: #f2f2f2; }
+        .action-link-url {
+            font-size: 12px;
+            color: #555;
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            word-break: break-all;
+        }
+        .body-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            margin: 10px 0 8px;
+        }
+        .body-header h4 { margin: 0; }
+        .body-tabs { display: flex; gap: 6px; }
+        .body-tab-btn {
+            padding: 5px 10px;
+            font-size: 12px;
+            border: 1px solid #bbb;
+            background: #fff;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        .body-tab-btn.active {
+            background: #111;
+            color: #fff;
+            border-color: #111;
+        }
+        .email-frame {
+            width: 100%;
+            height: 420px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+            background: #fff;
+            display: block;
+        }
+        .body-box {
+            border: 1px solid #ddd;
+            padding: 10px;
+            min-height: 150px;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            background: #fff;
+            font-size: 13px;
+            border-radius: 6px;
+        }
+        .body-box a { color: #06c; word-break: break-all; }
         /* Responsive design for narrow screens */
         @media (max-width: 600px) {
             .inbox { flex-direction: column; }
             .message-list, .message-content { width: 100%; border-right: none; padding-right: 0; }
-            .message-content { margin-top: 12px; }
+            .message-content { margin-top: 12px; max-height: none; }
         }
     </style>
 </head>
@@ -275,7 +779,7 @@ TEMPLATE = """
             <div class="header">
                 <span class="email-address">{{ email }}</span>
                 <div class="actions">
-                    <button class="copy-btn" onclick="copyText('{{ email }}')">Copy email</button>
+                    <button class="copy-btn" onclick="copyText('{{ email }}', this)">Copy email</button>
                     <button class="refresh-btn" onclick="manualRefresh('{{ email }}', 1)">Refresh</button>
                     <button class="new-btn" onclick="newEmail()">Tạo email mới</button>
                 </div>
@@ -295,8 +799,63 @@ TEMPLATE = """
         const POLL_INTERVAL = 3000;
         const state = {};
         emails.forEach((email) => { state[email] = { selectedId: null, timer: null }; });
-        function copyText(text) {
-            navigator.clipboard.writeText(text).then(() => alert('Đã copy: ' + text));
+        function esc(t) {
+            if (t === null || t === undefined) return '';
+            return String(t)
+                .replaceAll('&', '&amp;')
+                .replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;')
+                .replaceAll('"', '&quot;')
+                .replaceAll("'", '&#039;');
+        }
+        function linkifyText(t) {
+            if (!t) return '';
+            const s = String(t);
+            const re = /https?:\/\/[^\s<>"'\)\]]+/g;
+            let out = '', last = 0, m;
+            while ((m = re.exec(s)) !== null) {
+                const raw = m[0];
+                const url = raw.replace(/[.,;:!?]+$/, '');
+                const trail = raw.slice(url.length);
+                out += esc(s.slice(last, m.index));
+                const eu = esc(url);
+                out += `<a href="${eu}" target="_blank" rel="noopener noreferrer">${eu}</a>${esc(trail)}`;
+                last = m.index + raw.length;
+            }
+            out += esc(s.slice(last));
+            return out;
+        }
+        function toggleBodyMode(btn, mode) {
+            const view = btn.closest('.message-content');
+            if (!view) return;
+            const frame = view.querySelector('.email-frame');
+            const box = view.querySelector('.body-box');
+            view.querySelectorAll('.body-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+            if (frame) frame.style.display = mode === 'html' ? 'block' : 'none';
+            if (box) box.style.display = mode === 'text' ? 'block' : 'none';
+        }
+        async function copyText(text, btn) {
+            try {
+                await navigator.clipboard.writeText(text);
+            } catch (e) {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                ta.remove();
+            }
+            if (btn) {
+                const old = btn.dataset.origLabel || btn.textContent;
+                btn.dataset.origLabel = old;
+                btn.textContent = 'Đã copy!';
+                clearTimeout(btn._copyTimer);
+                btn._copyTimer = setTimeout(() => { btn.textContent = old; }, 1500);
+            } else {
+                alert('Đã copy: ' + text);
+            }
         }
         function manualRefresh(email, boxIndex) {
             fetchMessages(email, boxIndex, true);
@@ -314,7 +873,7 @@ TEMPLATE = """
                         li.classList.add('message-item');
                         if (msg.id === currentSelected) li.classList.add('active');
                         li.dataset.messageId = msg.id;
-                        li.innerHTML = `<strong>${msg.subject || '(no subject)'}</strong><br><small>From: ${msg.from || ''}</small>`;
+                        li.innerHTML = `<strong>${esc(msg.subject || '(no subject)')}</strong><br><small>From: ${esc(msg.from || '')}</small>`;
                         li.addEventListener('click', () => {
                             state[email].selectedId = msg.id;
                             listEl.querySelectorAll('.message-item').forEach(item => item.classList.remove('active'));
@@ -342,7 +901,7 @@ TEMPLATE = """
             .catch(err => console.error('Error fetching messages', err));
         }
         function fetchMessageDetail(email, messageId, boxIndex) {
-            fetch(`/api/message/${messageId}?email=` + encodeURIComponent(email))
+            fetch(`/api/message/${encodeURIComponent(messageId)}?email=` + encodeURIComponent(email))
             .then(r => r.json())
             .then(data => {
                 const contentEl = document.getElementById('content-' + boxIndex);
@@ -350,15 +909,26 @@ TEMPLATE = """
                     contentEl.innerHTML = '<span style="color:red;">Error fetching message.</span>';
                     return;
                 }
-                const otpHtml = data.otp ? `<div class="otp">OTP: ${data.otp} <button class="otp-copy" onclick="copyText('${data.otp}')">Copy</button></div>` : '';
-                const safeBody = data.body ? data.body.replace(/</g, '&lt;').replace(/>/g, '&gt;') : '';
+                const otpHtml = data.otp ? `<div class="otp">OTP: ${esc(data.otp)} <button type="button" class="otp-copy" data-copy="${esc(data.otp)}" onclick="copyText(this.dataset.copy, this)">Copy</button></div>` : '';
+                let linksHtml = '';
+                if (data.links && data.links.length) {
+                    const rows = data.links.map(l => `<div class="action-link-row"><a class="action-btn" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label || 'Mở liên kết')} ↗</a><button type="button" class="copy-link-btn" data-copy="${esc(l.url)}" onclick="copyText(this.dataset.copy, this)">Copy link</button><span class="action-link-url" title="${esc(l.url)}">${esc(l.url)}</span></div>`).join('');
+                    linksHtml = `<div class="action-links-box"><div class="action-links-title">🔗 Nút / Link xác minh phát hiện được</div>${rows}</div>`;
+                }
+                let bodySection = '';
+                if (data.body_html) {
+                    bodySection = `<div class="body-header"><h4>Nội dung mail</h4><div class="body-tabs"><button type="button" class="body-tab-btn active" data-mode="html" onclick="toggleBodyMode(this, 'html')">HTML (có nút)</button><button type="button" class="body-tab-btn" data-mode="text" onclick="toggleBodyMode(this, 'text')">Text thuần</button></div></div><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="${esc(data.body_html)}"></iframe><div class="body-box" style="display:none">${linkifyText(data.body || '')}</div>`;
+                } else {
+                    bodySection = `<div class="body-header"><h4>Nội dung mail</h4></div><div class="body-box">${linkifyText(data.body || '')}</div>`;
+                }
                 const formattedDate = data.date ? new Date(data.date).toLocaleString() : '';
                 contentEl.innerHTML = `
-                    <p><strong>Subject:</strong> ${data.subject || '(no subject)'}</p>
-                    <p><strong>From:</strong> ${data.from || ''}</p>
-                    <p><strong>Date:</strong> ${formattedDate}</p>
-                    <pre style="white-space: pre-wrap;">${safeBody}</pre>
+                    <p><strong>Subject:</strong> ${esc(data.subject || '(no subject)')}</p>
+                    <p><strong>From:</strong> ${esc(data.from || '')}</p>
+                    <p><strong>Date:</strong> ${esc(formattedDate)}</p>
                     ${otpHtml}
+                    ${linksHtml}
+                    ${bodySection}
                 `;
             })
             .catch(err => console.error('Error fetching message detail', err));
@@ -381,7 +951,7 @@ TEMPLATE = """
                 document.querySelector('.email-address').textContent = newAddr;
                 // Update buttons to reference the new email
                 const copyBtn = document.querySelector('.copy-btn');
-                copyBtn.setAttribute('onclick', "copyText('" + newAddr + "')");
+                copyBtn.setAttribute('onclick', "copyText('" + newAddr + "', this)");
                 const refreshBtn = document.querySelector('.refresh-btn');
                 refreshBtn.setAttribute('onclick', "manualRefresh('" + newAddr + "', 1)");
                 // Reset state: clear old polling interval and delete state entry
