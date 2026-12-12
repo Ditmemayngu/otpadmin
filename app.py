@@ -18,6 +18,7 @@ import json
 import os
 import random
 import re
+import time
 from urllib.parse import urlparse
 from flask import Flask, jsonify, render_template_string, request
 import requests
@@ -503,26 +504,133 @@ def index():
     return render_template_string(TEMPLATE, email=email)
 
 
+MAILBOX_CACHE_TTL = 20
+MESSAGE_CACHE_TTL = 3600
+MAILBOX_CACHE = {}
+MESSAGE_CACHE = {}
+
+
+class CatchMailRateLimitError(Exception):
+    def __init__(self, retry_after=20, detail=""):
+        super().__init__(detail or f"Rate limit exceeded. Retry after {retry_after}s.")
+        self.retry_after = retry_after
+        self.detail = detail
+
+
+class CatchMailError(Exception):
+    def __init__(self, status_code=500, detail=""):
+        super().__init__(detail or f"CatchMail HTTP {status_code}")
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _parse_catchmail_error(resp):
+    detail = ""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            detail = str(payload.get("detail") or payload.get("error") or "")
+    except Exception:
+        detail = ""
+    if not detail:
+        detail = f"CatchMail HTTP {resp.status_code}"
+    retry_after = 20
+    raw_ra = resp.headers.get("Retry-After") if hasattr(resp, "headers") and resp.headers else None
+    if raw_ra:
+        try:
+            retry_after = max(1, min(60, int(float(str(raw_ra).strip()))))
+        except Exception:
+            retry_after = 20
+    return retry_after, detail
+
+
+def _set_cache(cache, key, value, max_size):
+    if key not in cache and len(cache) >= max_size:
+        try:
+            cache.pop(next(iter(cache)))
+        except StopIteration:
+            pass
+    cache[key] = value
+
+
+def get_mailbox(email, force=False):
+    if not force:
+        entry = MAILBOX_CACHE.get(email)
+        if entry and (time.time() - entry[0]) < MAILBOX_CACHE_TTL:
+            return entry[1]
+    resp = requests.get(API_MAILBOX, params={"address": email}, timeout=10)
+    if resp.status_code == 429:
+        retry_after, detail = _parse_catchmail_error(resp)
+        raise CatchMailRateLimitError(retry_after, detail)
+    if not resp.ok:
+        _, detail = _parse_catchmail_error(resp)
+        raise CatchMailError(resp.status_code, detail)
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise CatchMailError(resp.status_code, "Phản hồi CatchMail không hợp lệ.")
+    messages = data.get("messages", []) or []
+    simplified = []
+    for msg in messages:
+        simplified.append({
+            "id": msg.get("id"),
+            "from": msg.get("from", ""),
+            "subject": msg.get("subject", ""),
+            "date": msg.get("date", ""),
+            "size": msg.get("size", 0),
+        })
+    _set_cache(MAILBOX_CACHE, email, (time.time(), simplified), 100)
+    return simplified
+
+
+def get_message_detail(email, message_id):
+    entry = MESSAGE_CACHE.get((email, message_id))
+    if entry and (time.time() - entry[0]) < MESSAGE_CACHE_TTL:
+        return entry[1]
+    resp = requests.get(API_MESSAGE.format(message_id), params={"mailbox": email}, timeout=10)
+    if resp.status_code == 429:
+        retry_after, detail = _parse_catchmail_error(resp)
+        raise CatchMailRateLimitError(retry_after, detail)
+    if not resp.ok:
+        _, detail = _parse_catchmail_error(resp)
+        raise CatchMailError(resp.status_code, detail)
+    msg = resp.json()
+    if not isinstance(msg, dict):
+        raise CatchMailError(resp.status_code, "Phản hồi CatchMail không hợp lệ.")
+    body_text, body_html = get_body_parts(msg)
+    sanitized_html = sanitize_email_html(body_html) if body_html else ""
+    links = extract_action_links(body_html, body_text)
+    detail_payload = {
+        "id": message_id,
+        "subject": msg.get("subject", ""),
+        "from": msg.get("from", ""),
+        "date": msg.get("date", ""),
+        "body": body_text,
+        "body_html": sanitized_html,
+        "otp": parse_otp(body_text),
+        "links": links,
+    }
+    _set_cache(MESSAGE_CACHE, (email, message_id), (time.time(), detail_payload), 200)
+    return detail_payload
+
+
 @app.route("/api/messages")
 def api_messages():
     """Return list of messages for the given email."""
     email = request.args.get("email", "").strip().lower()
     if not email:
         return jsonify({"error": "Missing email parameter"}), 400
+    force = request.args.get("force") == "1"
     try:
-        resp = requests.get(API_MAILBOX, params={"address": email}, timeout=10)
-        data = resp.json() if resp.ok else {}
-        messages = data.get("messages", []) if isinstance(data, dict) else []
-        simplified = []
-        for msg in messages:
-            simplified.append({
-                "id": msg.get("id"),
-                "from": msg.get("from", ""),
-                "subject": msg.get("subject", ""),
-                "date": msg.get("date", ""),
-                "size": msg.get("size", 0),
-            })
+        simplified = get_mailbox(email, force=force)
         return jsonify({"messages": simplified, "count": len(simplified)})
+    except CatchMailRateLimitError as e:
+        return jsonify({
+            "error": f"CatchMail giới hạn 1 lượt/20s. Tự thử lại sau {e.retry_after}s.",
+            "rate_limited": True,
+            "retry_after": e.retry_after,
+        }), 429
+    except CatchMailError as e:
+        return jsonify({"error": e.detail}), 502
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -534,21 +642,16 @@ def api_message(message_id):
     if not email:
         return jsonify({"error": "Missing email parameter"}), 400
     try:
-        resp = requests.get(API_MESSAGE.format(message_id), params={"mailbox": email}, timeout=10)
-        msg = resp.json() if resp.ok else {}
-        body_text, body_html = get_body_parts(msg)
-        sanitized_html = sanitize_email_html(body_html) if body_html else ""
-        links = extract_action_links(body_html, body_text)
+        detail_payload = get_message_detail(email, message_id)
+        return jsonify(detail_payload)
+    except CatchMailRateLimitError as e:
         return jsonify({
-            "id": message_id,
-            "subject": msg.get("subject", ""),
-            "from": msg.get("from", ""),
-            "date": msg.get("date", ""),
-            "body": body_text,
-            "body_html": sanitized_html,
-            "otp": parse_otp(body_text),
-            "links": links,
-        })
+            "error": f"CatchMail giới hạn 1 lượt/20s. Tự tải mail sau {e.retry_after}s.",
+            "rate_limited": True,
+            "retry_after": e.retry_after,
+        }), 429
+    except CatchMailError as e:
+        return jsonify({"error": e.detail}), 502
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -764,6 +867,16 @@ TEMPLATE = r"""
             border-radius: 6px;
         }
         .body-box a { color: #06c; word-break: break-all; }
+        .poll-status { font-size: 12px; color: #666; margin-bottom: 8px; min-height: 16px; }
+        .rate-notice {
+            background: #fff8e1;
+            border: 1px solid #ffe082;
+            color: #7a4f01;
+            padding: 10px 12px;
+            border-radius: 6px;
+            font-size: 13px;
+            margin: 8px 0;
+        }
         /* Responsive design for narrow screens */
         @media (max-width: 600px) {
             .inbox { flex-direction: column; }
@@ -784,6 +897,7 @@ TEMPLATE = r"""
                     <button class="new-btn" onclick="newEmail()">Tạo email mới</button>
                 </div>
             </div>
+            <div class="poll-status" id="poll-status-1">Tự cập nhật mỗi 22 giây</div>
             <div class="inbox">
                 <div class="message-list" id="list-1">
                     <ul></ul>
@@ -796,9 +910,20 @@ TEMPLATE = r"""
     </div>
     <script>
         const emails = ["{{ email }}"];
-        const POLL_INTERVAL = 3000;
+        const POLL_INTERVAL = 22000;
+        const msgCache = {};
         const state = {};
-        emails.forEach((email) => { state[email] = { selectedId: null, timer: null }; });
+        function initEmailState(email) {
+            state[email] = {
+                selectedId: null,
+                hasList: false,
+                timer: null,
+                countdownTimer: null,
+                msgRetryTimer: null,
+                msgCountdownTimer: null,
+            };
+        }
+        emails.forEach(initEmailState);
         function esc(t) {
             if (t === null || t === undefined) return '';
             return String(t)
@@ -857,21 +982,80 @@ TEMPLATE = r"""
                 alert('Đã copy: ' + text);
             }
         }
+        function setPollStatus(boxIndex, text, isError=false) {
+            const el = document.getElementById('poll-status-' + boxIndex);
+            if (!el) return;
+            el.textContent = text || '';
+            el.style.color = isError ? '#b00020' : '#666';
+        }
+        function clearEmailTimers(email) {
+            const st = state[email];
+            if (!st) return;
+            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+            if (st.countdownTimer) { clearInterval(st.countdownTimer); st.countdownTimer = null; }
+            if (st.msgRetryTimer) { clearTimeout(st.msgRetryTimer); st.msgRetryTimer = null; }
+            if (st.msgCountdownTimer) { clearInterval(st.msgCountdownTimer); st.msgCountdownTimer = null; }
+        }
+        function clearPollTimers(email) {
+            const st = state[email];
+            if (!st) return;
+            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+            if (st.countdownTimer) { clearInterval(st.countdownTimer); st.countdownTimer = null; }
+        }
+        function schedulePoll(email, boxIndex, delayMs=POLL_INTERVAL, prefix='Tự cập nhật sau') {
+            if (emails[0] !== email || !state[email]) return;
+            clearPollTimers(email);
+            let secs = Math.max(1, Math.ceil(delayMs / 1000));
+            setPollStatus(boxIndex, `${prefix} ${secs}s`);
+            state[email].countdownTimer = setInterval(() => {
+                secs -= 1;
+                if (secs <= 0 || emails[0] !== email || !state[email]) {
+                    if (state[email] && state[email].countdownTimer) {
+                        clearInterval(state[email].countdownTimer);
+                        state[email].countdownTimer = null;
+                    }
+                    return;
+                }
+                setPollStatus(boxIndex, `${prefix} ${secs}s`);
+            }, 1000);
+            state[email].timer = setTimeout(() => fetchMessages(email, boxIndex, false), delayMs);
+        }
         function manualRefresh(email, boxIndex) {
             fetchMessages(email, boxIndex, true);
         }
-        function fetchMessages(email, boxIndex, manual=false) {
-            fetch('/api/messages?email=' + encodeURIComponent(email))
-            .then(r => r.json())
-            .then(data => {
+        async function fetchMessages(email, boxIndex, manual=false) {
+            if (emails[0] !== email || !state[email]) return;
+            clearPollTimers(email);
+            if (manual) setPollStatus(boxIndex, 'Đang làm mới...');
+            try {
+                const resp = await fetch('/api/messages?email=' + encodeURIComponent(email) + (manual ? '&force=1' : ''), { cache: 'no-store' });
+                let data = {};
+                try { data = await resp.json(); } catch (e) {}
+                if (emails[0] !== email || !state[email]) return;
+                if (!resp.ok || data.error) {
+                    if (data.rate_limited) {
+                        const waitSec = Math.max(1, Number(data.retry_after) || 20);
+                        if (!state[email].hasList) {
+                            document.querySelector('#list-' + boxIndex + ' ul').innerHTML = `<li class="rate-notice">⏳ CatchMail giới hạn tốc độ, tự tải lại sau ${waitSec}s...</li>`;
+                        }
+                        schedulePoll(email, boxIndex, (waitSec + 1) * 1000, '⏳ CatchMail giới hạn tốc độ, tự thử lại sau');
+                        return;
+                    }
+                    setPollStatus(boxIndex, data.error || 'Lỗi tải danh sách mail', true);
+                    schedulePoll(email, boxIndex, POLL_INTERVAL, 'Tự thử lại sau');
+                    return;
+                }
+                state[email].hasList = true;
                 const listEl = document.querySelector('#list-' + boxIndex + ' ul');
                 const currentSelected = state[email].selectedId;
                 listEl.innerHTML = '';
                 if (data.messages && data.messages.length > 0) {
+                    const ids = data.messages.map(m => m.id);
+                    const selected = (currentSelected && ids.includes(currentSelected)) ? currentSelected : data.messages[0].id;
                     data.messages.forEach(msg => {
                         const li = document.createElement('li');
                         li.classList.add('message-item');
-                        if (msg.id === currentSelected) li.classList.add('active');
+                        if (msg.id === selected) li.classList.add('active');
                         li.dataset.messageId = msg.id;
                         li.innerHTML = `<strong>${esc(msg.subject || '(no subject)')}</strong><br><small>From: ${esc(msg.from || '')}</small>`;
                         li.addEventListener('click', () => {
@@ -882,13 +1066,11 @@ TEMPLATE = r"""
                         });
                         listEl.appendChild(li);
                     });
-                    if (!currentSelected) {
-                        const firstId = data.messages[0].id;
-                        state[email].selectedId = firstId;
-                        listEl.querySelector('li').classList.add('active');
-                        fetchMessageDetail(email, firstId, boxIndex);
-                    } else if (manual) {
-                        if (currentSelected) fetchMessageDetail(email, currentSelected, boxIndex);
+                    if (currentSelected !== selected || manual) {
+                        state[email].selectedId = selected;
+                        await fetchMessageDetail(email, selected, boxIndex);
+                    } else {
+                        schedulePoll(email, boxIndex, POLL_INTERVAL);
                     }
                 } else {
                     const li = document.createElement('li');
@@ -896,46 +1078,96 @@ TEMPLATE = r"""
                     listEl.appendChild(li);
                     document.getElementById('content-' + boxIndex).innerHTML = '<em>No message.</em>';
                     state[email].selectedId = null;
+                    schedulePoll(email, boxIndex, POLL_INTERVAL);
                 }
-            })
-            .catch(err => console.error('Error fetching messages', err));
+            } catch (err) {
+                console.error('Error fetching messages', err);
+                if (emails[0] === email && state[email]) {
+                    setPollStatus(boxIndex, 'Lỗi mạng, giữ nguyên danh sách hiện tại', true);
+                    schedulePoll(email, boxIndex, POLL_INTERVAL, 'Tự thử lại sau');
+                }
+            }
         }
-        function fetchMessageDetail(email, messageId, boxIndex) {
-            fetch(`/api/message/${encodeURIComponent(messageId)}?email=` + encodeURIComponent(email))
-            .then(r => r.json())
-            .then(data => {
-                const contentEl = document.getElementById('content-' + boxIndex);
-                if (data.error) {
-                    contentEl.innerHTML = '<span style="color:red;">Error fetching message.</span>';
+        function renderMessageDetail(contentEl, data) {
+            const otpHtml = data.otp ? `<div class="otp">OTP: ${esc(data.otp)} <button type="button" class="otp-copy" data-copy="${esc(data.otp)}" onclick="copyText(this.dataset.copy, this)">Copy</button></div>` : '';
+            let linksHtml = '';
+            if (data.links && data.links.length) {
+                const rows = data.links.map(l => `<div class="action-link-row"><a class="action-btn" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label || 'Mở liên kết')} ↗</a><button type="button" class="copy-link-btn" data-copy="${esc(l.url)}" onclick="copyText(this.dataset.copy, this)">Copy link</button><span class="action-link-url" title="${esc(l.url)}">${esc(l.url)}</span></div>`).join('');
+                linksHtml = `<div class="action-links-box"><div class="action-links-title">🔗 Nút / Link xác minh phát hiện được</div>${rows}</div>`;
+            }
+            let bodySection = '';
+            if (data.body_html) {
+                bodySection = `<div class="body-header"><h4>Nội dung mail</h4><div class="body-tabs"><button type="button" class="body-tab-btn active" data-mode="html" onclick="toggleBodyMode(this, 'html')">HTML (có nút)</button><button type="button" class="body-tab-btn" data-mode="text" onclick="toggleBodyMode(this, 'text')">Text thuần</button></div></div><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="${esc(data.body_html)}"></iframe><div class="body-box" style="display:none">${linkifyText(data.body || '')}</div>`;
+            } else {
+                bodySection = `<div class="body-header"><h4>Nội dung mail</h4></div><div class="body-box">${linkifyText(data.body || '')}</div>`;
+            }
+            const formattedDate = data.date ? new Date(data.date).toLocaleString() : '';
+            contentEl.innerHTML = `
+                <p><strong>Subject:</strong> ${esc(data.subject || '(no subject)')}</p>
+                <p><strong>From:</strong> ${esc(data.from || '')}</p>
+                <p><strong>Date:</strong> ${esc(formattedDate)}</p>
+                ${otpHtml}
+                ${linksHtml}
+                ${bodySection}
+            `;
+        }
+        async function fetchMessageDetail(email, messageId, boxIndex) {
+            if (emails[0] !== email || !state[email]) return;
+            const st = state[email];
+            if (st.msgRetryTimer) { clearTimeout(st.msgRetryTimer); st.msgRetryTimer = null; }
+            if (st.msgCountdownTimer) { clearInterval(st.msgCountdownTimer); st.msgCountdownTimer = null; }
+            const contentEl = document.getElementById('content-' + boxIndex);
+            const cacheKey = email + '::' + messageId;
+            if (msgCache[cacheKey]) {
+                renderMessageDetail(contentEl, msgCache[cacheKey]);
+                schedulePoll(email, boxIndex, POLL_INTERVAL);
+                return;
+            }
+            contentEl.innerHTML = '<em>Đang tải nội dung mail...</em>';
+            try {
+                const resp = await fetch(`/api/message/${encodeURIComponent(messageId)}?email=` + encodeURIComponent(email), { cache: 'no-store' });
+                let data = {};
+                try { data = await resp.json(); } catch (e) {}
+                if (emails[0] !== email || !state[email] || state[email].selectedId !== messageId) return;
+                if (!resp.ok || data.error) {
+                    if (data.rate_limited) {
+                        const waitSec = Math.max(1, Number(data.retry_after) || 20);
+                        contentEl.innerHTML = `<div class="rate-notice">⏳ CatchMail giới hạn 1 lượt/20s — tự tải nội dung mail sau <b class="msg-retry-sec">${waitSec}</b>s... <button type="button" id="retry-msg-btn">Thử lại ngay</button></div>`;
+                        const retryBtn = document.getElementById('retry-msg-btn');
+                        if (retryBtn) retryBtn.addEventListener('click', () => fetchMessageDetail(email, messageId, boxIndex));
+                        schedulePoll(email, boxIndex, (waitSec + 23) * 1000, 'Tự cập nhật inbox sau');
+                        let left = waitSec;
+                        st.msgCountdownTimer = setInterval(() => {
+                            left -= 1;
+                            const sp = contentEl.querySelector('.msg-retry-sec');
+                            if (sp) sp.textContent = String(Math.max(0, left));
+                            if (left <= 0 && st.msgCountdownTimer) {
+                                clearInterval(st.msgCountdownTimer);
+                                st.msgCountdownTimer = null;
+                            }
+                        }, 1000);
+                        st.msgRetryTimer = setTimeout(() => {
+                            if (emails[0] === email && state[email] && state[email].selectedId === messageId) {
+                                fetchMessageDetail(email, messageId, boxIndex);
+                            }
+                        }, (waitSec + 1) * 1000);
+                        return;
+                    }
+                    contentEl.innerHTML = `<span style="color:red;">${esc(data.error || 'Error fetching message.')}</span>`;
+                    schedulePoll(email, boxIndex, POLL_INTERVAL);
                     return;
                 }
-                const otpHtml = data.otp ? `<div class="otp">OTP: ${esc(data.otp)} <button type="button" class="otp-copy" data-copy="${esc(data.otp)}" onclick="copyText(this.dataset.copy, this)">Copy</button></div>` : '';
-                let linksHtml = '';
-                if (data.links && data.links.length) {
-                    const rows = data.links.map(l => `<div class="action-link-row"><a class="action-btn" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label || 'Mở liên kết')} ↗</a><button type="button" class="copy-link-btn" data-copy="${esc(l.url)}" onclick="copyText(this.dataset.copy, this)">Copy link</button><span class="action-link-url" title="${esc(l.url)}">${esc(l.url)}</span></div>`).join('');
-                    linksHtml = `<div class="action-links-box"><div class="action-links-title">🔗 Nút / Link xác minh phát hiện được</div>${rows}</div>`;
-                }
-                let bodySection = '';
-                if (data.body_html) {
-                    bodySection = `<div class="body-header"><h4>Nội dung mail</h4><div class="body-tabs"><button type="button" class="body-tab-btn active" data-mode="html" onclick="toggleBodyMode(this, 'html')">HTML (có nút)</button><button type="button" class="body-tab-btn" data-mode="text" onclick="toggleBodyMode(this, 'text')">Text thuần</button></div></div><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="${esc(data.body_html)}"></iframe><div class="body-box" style="display:none">${linkifyText(data.body || '')}</div>`;
-                } else {
-                    bodySection = `<div class="body-header"><h4>Nội dung mail</h4></div><div class="body-box">${linkifyText(data.body || '')}</div>`;
-                }
-                const formattedDate = data.date ? new Date(data.date).toLocaleString() : '';
-                contentEl.innerHTML = `
-                    <p><strong>Subject:</strong> ${esc(data.subject || '(no subject)')}</p>
-                    <p><strong>From:</strong> ${esc(data.from || '')}</p>
-                    <p><strong>Date:</strong> ${esc(formattedDate)}</p>
-                    ${otpHtml}
-                    ${linksHtml}
-                    ${bodySection}
-                `;
-            })
-            .catch(err => console.error('Error fetching message detail', err));
+                msgCache[cacheKey] = data;
+                renderMessageDetail(contentEl, data);
+                schedulePoll(email, boxIndex, POLL_INTERVAL);
+            } catch (err) {
+                console.error('Error fetching message detail', err);
+                contentEl.innerHTML = '<span style="color:red;">Error fetching message.</span>';
+                schedulePoll(email, boxIndex, POLL_INTERVAL, 'Tự thử lại sau');
+            }
         }
         // Generate a new random email without reloading the page.
         function newEmail() {
-            // Save the current email for cleanup
             const currentEmail = emails[0];
             fetch('/api/new-email')
             .then(r => r.json())
@@ -945,27 +1177,18 @@ TEMPLATE = r"""
                     return;
                 }
                 const newAddr = data.email;
-                // Update emails array
+                clearEmailTimers(currentEmail);
+                delete state[currentEmail];
                 emails[0] = newAddr;
-                // Update UI elements with the new email
                 document.querySelector('.email-address').textContent = newAddr;
-                // Update buttons to reference the new email
                 const copyBtn = document.querySelector('.copy-btn');
                 copyBtn.setAttribute('onclick', "copyText('" + newAddr + "', this)");
                 const refreshBtn = document.querySelector('.refresh-btn');
                 refreshBtn.setAttribute('onclick', "manualRefresh('" + newAddr + "', 1)");
-                // Reset state: clear old polling interval and delete state entry
-                if (state[currentEmail] && state[currentEmail].timer) {
-                    clearInterval(state[currentEmail].timer);
-                }
-                delete state[currentEmail];
-                state[newAddr] = { selectedId: null, timer: null };
-                // Clear inbox UI and show loading
+                initEmailState(newAddr);
                 document.querySelector('#list-1 ul').innerHTML = '';
                 document.getElementById('content-1').innerHTML = '<em>Đang tải...</em>';
-                // Fetch messages for new email and restart polling
                 fetchMessages(newAddr, 1);
-                state[newAddr].timer = setInterval(() => fetchMessages(newAddr, 1), POLL_INTERVAL);
             })
             .catch(err => {
                 console.error('Error generating new email', err);
@@ -973,9 +1196,7 @@ TEMPLATE = r"""
         }
         // Poll messages periodically
         emails.forEach((email) => {
-            const boxIndex = 1;
-            fetchMessages(email, boxIndex);
-            state[email].timer = setInterval(() => fetchMessages(email, boxIndex), POLL_INTERVAL);
+            fetchMessages(email, 1);
         });
     </script>
 </body>
